@@ -242,32 +242,46 @@ def fetch_llm(user_id, prompt):
     }
     
     # 向Cloudflare发起最终请求
-    try:
-        res = requests.post(API_URL, json=payload, headers={"Authorization": f"Bearer {API_KEY}"}, timeout=120)
-        if res.status_code == 200:
-            data = res.json()
-            response_text = data["choices"][0]["message"]["content"]
+    max_retries = 2  # 设置最大重试次数为 2 次
+    for attempt in range(max_retries):
+        try:
+            res = requests.post(API_URL, json=payload, headers={"Authorization": f"Bearer {API_KEY}"}, timeout=180)
             
-            with pool_lock:
-                history_pool[user_id].append({"role": "assistant", "content": response_text})
-                if len(history_pool[user_id]) > MAX_HISTORY:
-                    history_pool[user_id] = history_pool[user_id][-MAX_HISTORY:]
-
-                # 给用户展示用的结果（存入 task_pool 等待微信服务器拉取）
-                # 只有在这里，才调用降维清洗函数
-                cleaned_text_for_user = clean_markdown_for_wechat(response_text)
+            if res.status_code == 200:
+                data = res.json()
+                response_text = data["choices"][0]["message"]["content"]
                 
-                task_pool[user_id]["result"] = cleaned_text_for_user
-                task_pool[user_id]["status"] = "done"
-        else:
-            raise Exception(f"HTTP {res.status_code}: {res.text}")
-    except Exception as e:
-        print(f"请求失败: {e}")
-        with pool_lock:
-            task_pool[user_id]["result"] = f"处理失败，错误原因: {str(e)}"
-            task_pool[user_id]["status"] = "error"
-            if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
-                history_pool[user_id].pop()
+                with pool_lock:
+                    history_pool[user_id].append({"role": "assistant", "content": response_text})
+                    if len(history_pool[user_id]) > MAX_HISTORY:
+                        history_pool[user_id] = history_pool[user_id][-MAX_HISTORY:]
+                    
+                    cleaned_text_for_user = clean_markdown_for_wechat(response_text)
+                    task_pool[user_id]["result"] = cleaned_text_for_user
+                    task_pool[user_id]["status"] = "done"
+                break  # 成功拿到数据，跳出重试循环
+                
+            else:
+                raise Exception(f"HTTP {res.status_code}: {res.text}")
+                
+        except requests.exceptions.ReadTimeout:
+            print(f"⚠️第 {attempt + 1} 次请求 Cloudflare 超时，正在准备重试...")
+            if attempt == max_retries - 1: # 如果是最后一次还是超时
+                with pool_lock:
+                    task_pool[user_id]["result"] = "大模型思考时间过长，触发了 Cloudflare 的超时限制，请稍后再试。"
+                    task_pool[user_id]["status"] = "error"
+                    if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
+                        history_pool[user_id].pop()
+                        
+        except Exception as e:
+            # 其他非超时类错误（如 API Key 错误等），直接报错，不重试
+            print(f"请求失败: {e}")
+            with pool_lock:
+                task_pool[user_id]["result"] = f"处理失败: {str(e)}"
+                task_pool[user_id]["status"] = "error"
+                if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
+                    history_pool[user_id].pop()
+            break
 
 # ==========================================
 # 极简鉴权拦截器
@@ -290,48 +304,60 @@ def generate_image(user_id, prompt):
     ai_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-2-klein-4b"
     headers = {"Authorization": f"Bearer {CF_API_TOKEN}"}
     
-    try:
-        # 将超时放宽到 120 秒，给大模型充足的算力时间
-        payload = {
-            "prompt": (None, prompt) # (文件名/字段名, 内容)
-        }
-        res = requests.post(ai_url, headers=headers, files=payload, timeout=120)
-        
-        if res.status_code == 200:
-            image_filename = f"{uuid.uuid4().hex}.png"
-            image_path = os.path.join("static", image_filename)
+    max_retries = 2  # 设置最多请求 2 次（1次正常请求 + 1次失败重试）
+    
+    for attempt in range(max_retries):
+        try:
+            payload = {
+                "prompt": (None, prompt) # (文件名/字段名, 内容)
+            }
             
-            # 防御性解析：处理 CF 可能返回 base64 JSON 的情况
-            content_type = res.headers.get("Content-Type", "")
-            if "application/json" in content_type:
-                import base64
-                data = res.json()
-                if "result" in data and "image" in data["result"]:
-                    img_bytes = base64.b64decode(data["result"]["image"])
-                    with open(image_path, "wb") as f:
-                        f.write(img_bytes)
-                else:
-                    raise Exception("未知的JSON图像返回结构")
-            else:
-                # 正常的二进制流直接写入
-                with open(image_path, "wb") as f:
-                    f.write(res.content)
+            res = requests.post(ai_url, headers=headers, files=payload, timeout=240)
             
-            with pool_lock:
-                task_pool[user_id]["result"] = image_filename
-                task_pool[user_id]["status"] = "done_image" 
-        else:
-            # 直接把 Cloudflare 真实的 HTTP 状态码和报错内容抛给用户看！
-            error_msg = f"HTTP {res.status_code}: {res.text}"
-            print(f"日志报错: {error_msg}")
-            with pool_lock:
-                task_pool[user_id]["result"] = f"出图失败，云端返回: {error_msg}"
-                task_pool[user_id]["status"] = "error"
+            if res.status_code == 200:
+                image_filename = f"{uuid.uuid4().hex}.png"
+                image_path = os.path.join("static", image_filename)
                 
-    except Exception as e:
-        with pool_lock:
-            task_pool[user_id]["result"] = f"请求异常或超时: {str(e)}"
-            task_pool[user_id]["status"] = "error"
+                # 防御性解析：处理 CF 可能返回 base64 JSON 的情况
+                content_type = res.headers.get("Content-Type", "")
+                if "application/json" in content_type:
+                    import base64
+                    data = res.json()
+                    if "result" in data and "image" in data["result"]:
+                        img_bytes = base64.b64decode(data["result"]["image"])
+                        with open(image_path, "wb") as f:
+                            f.write(img_bytes)
+                    else:
+                        raise Exception("未知的JSON图像返回结构")
+                else:
+                    # 正常的二进制流直接写入
+                    with open(image_path, "wb") as f:
+                        f.write(res.content)
+                
+                with pool_lock:
+                    task_pool[user_id]["result"] = image_filename
+                    task_pool[user_id]["status"] = "done_image" 
+                    
+                break  # 【关键】成功拿到图片，直接跳出重试循环
+                
+            else:
+                # Cloudflare 返回了 5xx 或 4xx 错误
+                raise Exception(f"HTTP {res.status_code}: {res.text}")
+                
+        except requests.exceptions.ReadTimeout:
+            print(f"⚠️第 {attempt + 1} 次画图请求 Cloudflare 超时，正在准备重试...")
+            if attempt == max_retries - 1:  # 如果已经是最后一次尝试，妥协报错
+                with pool_lock:
+                    task_pool[user_id]["result"] = "云端 GPU 算力排队严重或生成时间过长，触发了超时限制，请稍后再试。"
+                    task_pool[user_id]["status"] = "error"
+                    
+        except Exception as e:
+            error_msg = str(e)
+            print(f"画图请求异常: {error_msg}")
+            with pool_lock:
+                task_pool[user_id]["result"] = f"出图失败: {error_msg}"
+                task_pool[user_id]["status"] = "error"
+            break  # 直接退出循环
 
 # ==========================================
 # 画图专用入口
