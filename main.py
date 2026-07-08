@@ -8,9 +8,9 @@ import random
 import uuid
 import threading
 from flask import Flask, render_template, request, jsonify
-from gevent.pywsgi import WSGIServer
 from duckduckgo_search import DDGS
 from datetime import datetime, timedelta, timezone
+from waitress import serve
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 if not os.path.exists("static"):
@@ -476,6 +476,6 @@ def bear():
     return render_template('bear.txt', random_color=random_color)
 
 if __name__ == '__main__':
-    http_server = WSGIServer(("0.0.0.0", 5000), app)
-    print("Server started on port 5000...")
-    http_server.serve_forever()
+    print("Server started on port 5000 using Waitress...")
+    # 配置 threads=10，确保有充足的原生线程池来处理高并发请求
+    serve(app, host="0.0.0.0", port=5000, threads=10)
