@@ -182,18 +182,16 @@ def get_web_search_context(query):
         return ""
 
 # ==========================================
-# 混合上下文融合架构 (Hybrid Context Fusion)
+# 混合上下文融合架构 + 高可用双引擎兜底 (Hybrid Context + HA Fallback)
 # ==========================================
 def fetch_llm(user_id, prompt):
     global task_pool, history_pool
 
-    # 获取当前准确的北京时间 (UTC+8)
     bj_tz = timezone(timedelta(hours=8))
     current_time = datetime.now(bj_tz).strftime("%Y年%m月%d日 %H:%M %A")
 
     print(f"🚀启动并行检索流 -> 提问: {prompt}")
     
-    # 同时进货：不管三七二十一，两路数据直接全量抓取
     try:
         kb_context = search_knowledge_base(prompt)
     except Exception as e:
@@ -206,10 +204,8 @@ def fetch_llm(user_id, prompt):
         print(f"全网实时搜索异常: {e}")
         web_context = ""
 
-    # 【调试日志】可以在控制台清晰看到两路数据的丰满程度
     print(f"📊[混合检索数据量] 知识库: {len(kb_context if kb_context else '')} 字 | 全网搜索: {len(web_context if web_context else '')} 字")
 
-    # 编写“降维打击”系统提示词，把整合/抛弃的逻辑完全交给大模型的大脑
     system_role_desc = (
         f"你是一个微信公众号的智能助手。【重要提示：当前真实北京时间是 {current_time}】。\n"
         "为了协助你完成最高质量的回答，后台系统已为你同时检索了【本地私有知识库】和【全网实时搜索引擎】。\n\n"
@@ -222,7 +218,6 @@ def fetch_llm(user_id, prompt):
         f"【联网搜索资料】开始：\n{web_context}\n【联网搜索资料】结束。"
     )
 
-    # 组装历史记录
     with pool_lock:
         if user_id not in history_pool:
             history_pool[user_id] = []
@@ -235,53 +230,63 @@ def fetch_llm(user_id, prompt):
     system_prompt = {"role": "system", "content": system_role_desc}
     messages_to_send = [system_prompt] + current_messages
 
-    payload = {
-        "model": MODEL, 
-        "messages": messages_to_send,
-        "max_tokens": MAX_TOKENS
-    }
+    # ==========================================
+    # 🌟 核心升级：高可用主备模型轮询策略
+    # ==========================================
+    fallback_model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    models_to_try = [MODEL, fallback_model] # MODEL 是环境变量里的主模型
     
-    # 向Cloudflare发起最终请求
-    max_retries = 2  # 设置最大重试次数为 2 次
-    for attempt in range(max_retries):
+    success = False
+    error_logs = [] # 用于收集每个模型失败的真实原因
+    
+    for attempt, current_model in enumerate(models_to_try):
+        role_label = "主模型" if attempt == 0 else "备用重火力模型"
+        print(f"🔄[切换引擎] 正在呼叫 {role_label}: {current_model}")
+        
+        payload = {
+            "model": current_model, 
+            "messages": messages_to_send,
+            "max_tokens": MAX_TOKENS
+        }
+        
         try:
             res = requests.post(API_URL, json=payload, headers={"Authorization": f"Bearer {API_KEY}"}, timeout=180)
             
             if res.status_code == 200:
                 data = res.json()
+                # 兼容 OpenAI 格式返回
                 response_text = data["choices"][0]["message"]["content"]
                 
                 with pool_lock:
                     history_pool[user_id].append({"role": "assistant", "content": response_text})
                     if len(history_pool[user_id]) > MAX_HISTORY:
                         history_pool[user_id] = history_pool[user_id][-MAX_HISTORY:]
-                    
+
                     cleaned_text_for_user = clean_markdown_for_wechat(response_text)
                     task_pool[user_id]["result"] = cleaned_text_for_user
                     task_pool[user_id]["status"] = "done"
-                break  # 成功拿到数据，跳出重试循环
+                    
+                success = True
+                print(f"✅ {role_label} 回答成功！")
+                break  # 成功拿到数据，直接跳出重试循环
                 
             else:
-                raise Exception(f"HTTP {res.status_code}: {res.text}")
+                error_logs.append(f"[{current_model}] 拒绝响应 HTTP {res.status_code}: {res.text}")
                 
         except requests.exceptions.ReadTimeout:
-            print(f"⚠️第 {attempt + 1} 次请求 Cloudflare 超时，正在准备重试...")
-            if attempt == max_retries - 1: # 如果是最后一次还是超时
-                with pool_lock:
-                    task_pool[user_id]["result"] = "大模型思考时间过长，触发了 Cloudflare 的超时限制，请稍后再试。"
-                    task_pool[user_id]["status"] = "error"
-                    if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
-                        history_pool[user_id].pop()
-                        
+            error_logs.append(f"[{current_model}] 思考超时 (ReadTimeout)")
         except Exception as e:
-            # 其他非超时类错误（如 API Key 错误等），直接报错，不重试
-            print(f"请求失败: {e}")
-            with pool_lock:
-                task_pool[user_id]["result"] = f"处理失败: {str(e)}"
-                task_pool[user_id]["status"] = "error"
-                if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
-                    history_pool[user_id].pop()
-            break
+            error_logs.append(f"[{current_model}] 发生异常: {str(e)}")
+            
+    # 如果把主模型和备选模型都试了一遍还是不行，抛出最终错误
+    if not success:
+        print(f"❌所有模型均告溃败:\n" + "\n".join(error_logs))
+        with pool_lock:
+            task_pool[user_id]["result"] = "大模型可能遇到了无法解答或涉及安全限制的难题，全部罢工了。换个简单的问法试试吧！"
+            task_pool[user_id]["status"] = "error"
+            # 撤回用户最后一次发送的问题，避免污染历史上下文
+            if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
+                history_pool[user_id].pop()
 
 # ==========================================
 # 极简鉴权拦截器
