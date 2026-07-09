@@ -8,7 +8,6 @@ import random
 import uuid
 import threading
 from flask import Flask, render_template, request, jsonify
-from duckduckgo_search import DDGS
 from datetime import datetime, timedelta, timezone
 from waitress import serve
 
@@ -26,6 +25,7 @@ MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "1024"))
 MAX_HISTORY = int(os.environ.get("MAX_HISTORY", "10"))
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN")
+TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
 INDEX_NAME = "wx-kb"
 
 # 线程锁，确保多用户并发访问字典时的绝对安全
@@ -160,25 +160,54 @@ def search_knowledge_base(query_text):
         print(f"检索失败: {e}")
         return ""
 
+import traceback
+
 # ==========================================
 # 联网搜索辅助函数
 # ==========================================
 def get_web_search_context(query):
-    """使用 DuckDuckGo 获取全网最新信息"""
+    """使用 Tavily API 获取专为 LLM 优化的全网最新信息"""
+    if not TAVILY_API_KEY:
+        print("⚠️[联网搜索警告] 未配置 TAVILY_API_KEY，已自动跳过网络检索。")
+        return ""
+
+    print(f"🌐[Tavily 搜索] 正在全网检索关键词: {query}")
     try:
-        with DDGS() as ddgs:
-            # 搜索前 3 条网页结果
-            results = list(ddgs.text(query, max_results=3))
+        url = "https://api.tavily.com/search"
+        payload = {
+            "api_key": TAVILY_API_KEY,
+            "query": query,
+            "search_depth": "basic", # basic 速度最快，对于日常问答已经足够
+            "max_results": 3,        # 抓取前 3 条核心结果
+            "include_answer": False  # 我们只需要参考资料，让咱们自己的大模型来回答
+        }
+        
+        # 发起请求，设置 15 秒超时防止网络卡顿
+        res = requests.post(url, json=payload, timeout=15)
+        
+        if res.status_code == 200:
+            data = res.json()
+            results = data.get("results", [])
             
             if not results:
-                return "未找到相关的网络搜索结果。"
+                print("⚠️[Tavily 搜索] 未找到相关结果，可能是该关键词过于冷门。")
+                return ""
                 
             context = ""
             for i, r in enumerate(results):
-                context += f"[{i+1}] 标题：{r.get('title', '')}\n摘要：{r.get('body', '')}\n链接：{r.get('href', '')}\n\n"
+                # Tavily 返回的字段名是 title, content, url
+                context += f"[{i+1}] 标题：{r.get('title', '')}\n摘要：{r.get('content', '')}\n链接：{r.get('url', '')}\n\n"
+            
+            print(f"✅[Tavily 搜索成功] 成功抓取到 {len(results)} 条高质量网络数据！")
             return context
+            
+        else:
+            print(f"❌[Tavily 搜索异常] HTTP {res.status_code}: {res.text}")
+            return ""
+            
     except Exception as e:
-        print(f"DuckDuckGo搜索出错: {e}")
+        print(f"❌[Tavily 搜索彻底崩溃] 报错信息如下：")
+        traceback.print_exc()
         return ""
 
 # ==========================================
