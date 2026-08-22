@@ -20,7 +20,7 @@ if not os.path.exists("static"):
 # ==========================================
 API_KEY = os.environ.get("API_KEY", "your_api_key")
 API_URL = os.environ.get("API_URL", "https://example.com")
-MODEL = os.environ.get("MODEL", "@cf/meta/llama-3.2-11b-vision-instruct")
+MODEL = os.environ.get("MODEL", "@cf/google/gemma-4-26b-a4b-it")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "1024"))
 MAX_HISTORY = int(os.environ.get("MAX_HISTORY", "10"))
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID")
