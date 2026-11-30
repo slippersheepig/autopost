@@ -1,10 +1,13 @@
-'''
+"""
 This is the main Python file that runs the Flask application and the LLM buffering proxy with session history.
-'''
+"""
+import base64
+import colorsys
 import os
 import re
 import requests
 import random
+import traceback
 import uuid
 import threading
 from flask import Flask, render_template, request, jsonify
@@ -12,8 +15,7 @@ from datetime import datetime, timedelta, timezone
 from waitress import serve
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
-if not os.path.exists("static"):
-    os.makedirs("static")
+os.makedirs("static", exist_ok=True)
 
 # ==========================================
 # 环境变量配置
@@ -38,7 +40,7 @@ history_pool = {}
 def clean_markdown_for_wechat(md_text):
     if not md_text:
         return ""
-    
+
     text = md_text
 
     # 1. 清理 LaTeX 公式界定符 (如 \[ \], \( \), $$, $)
@@ -78,56 +80,56 @@ def clean_markdown_for_wechat(md_text):
         r'\\neq': '≠',
         r'\\cdot': '·'
     }
-    
+
     for latex, unicode_char in latex_symbols.items():
         # (?![a-zA-Z]) 防止误杀变体命令
         text = re.sub(latex + r'(?![a-zA-Z])', unicode_char, text)
 
     # 6. 转换超链接: [文字](URL) -> <a href="URL">文字</a>
     text = re.sub(r'\[([^\]]+)\]\((http[s]?://[^\)]+)\)', r'<a href="\2">\1</a>', text)
-    
+
     # 7. 转换标题: ### 标题 -> 【标题】
     text = re.sub(r'^#+\s+(.*)$', r'【\1】', text, flags=re.MULTILINE)
-    
+
     # 8. 移除加粗、斜体和删除线符号
     text = re.sub(r'\*\*(.*?)\*\*', r'\1', text)
     text = re.sub(r'\*(.*?)\*', r'\1', text)
     text = re.sub(r'~~(.*?)~~', r'\1', text)
-    
+
     # 9. 优化无序列表 (支持 -, *, +)
     text = re.sub(r'^\s*[-*+]\s+', '• ', text, flags=re.MULTILINE)
-    
+
     # 10. 优化引用块 (将 > 替换为竖线，视觉上模拟引用效果)
     text = re.sub(r'^\s*>\s+(.*)$', r'| \1', text, flags=re.MULTILINE)
 
     # 11. 清理多行代码块记号
     text = re.sub(r'```[a-zA-Z]*\n', '\n', text)
     text = re.sub(r'```', '', text)
-    
+
     # 12. 清理行内单反引号 (`result` -> result)
     text = re.sub(r'`([^`]+)`', r'\1', text)
-    
+
     # 13. 处理多余的连续换行，保持聊天气泡排版紧凑
     text = re.sub(r'\n{3,}', '\n\n', text)
-    
+
     return text.strip()
-    
+
 def find_smart_split_index(text, max_length=600):
     """智能寻找前 max_length 个字符中最合适的标点符号进行断句"""
     if len(text) <= max_length:
         return len(text)
-        
+
     segment = text[:max_length]
     # 定义标点符号的优先级（双换行最高，逗号最低）
     punctuation_marks = ['\n\n', '\n', '。', '！', '？', '.', '!', '?', '；', ';', '，', ',']
-    
+
     for punct in punctuation_marks:
         # 从右向左找，找到这段话里最后一个该类型的标点
         split_index = segment.rfind(punct)
         if split_index != -1:
             # 切割点包含标点符号本身
             return split_index + len(punct)
-            
+
     # 如果极端情况下 600 字里一个标点都没有，就只能强行硬切
     return max_length
 
@@ -135,32 +137,30 @@ def search_knowledge_base(query_text):
     """从 Cloudflare Vectorize 搜索最相关的文本"""
     if not CF_ACCOUNT_ID or not CF_API_TOKEN:
         return ""
-        
+
     headers = {"Authorization": f"Bearer {CF_API_TOKEN}"}
     ai_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/baai/bge-m3"
     query_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/vectorize/v2/indexes/{INDEX_NAME}/query"
-    
+
     try:
         # 1. 把用户的问题变成向量
-        emb_res = requests.post(ai_url, headers=headers, json={"text": [query_text]}).json()
+        emb_res = requests.post(ai_url, headers=headers, json={"text": [query_text]}, timeout=30).json()
         query_vector = emb_res["result"]["data"][0]
-        
+
         # 2. 去数据库搜最相似的 3 个段落，并要求返回 metadata（原文）
         search_res = requests.post(query_url, headers=headers, json={
             "vector": query_vector,
             "topK": 3,
             "returnValues": False,
             "returnMetadata": "all"
-        }).json()
-        
+        }, timeout=30).json()
+
         # 3. 拼接搜到的文本
         contexts = [match["metadata"]["text"] for match in search_res["result"]["matches"]]
         return "\n\n---\n\n".join(contexts)
     except Exception as e:
         print(f"检索失败: {e}")
         return ""
-
-import traceback
 
 # ==========================================
 # 联网搜索辅助函数
@@ -181,32 +181,32 @@ def get_web_search_context(query):
             "max_results": 3,        # 抓取前 3 条核心结果
             "include_answer": False  # 我们只需要参考资料，让咱们自己的大模型来回答
         }
-        
+
         # 发起请求，设置 15 秒超时防止网络卡顿
         res = requests.post(url, json=payload, timeout=15)
-        
+
         if res.status_code == 200:
             data = res.json()
             results = data.get("results", [])
-            
+
             if not results:
                 print("⚠️[Tavily 搜索] 未找到相关结果，可能是该关键词过于冷门。")
                 return ""
-                
+
             context = ""
             for i, r in enumerate(results):
                 # Tavily 返回的字段名是 title, content, url
                 context += f"[{i+1}] 标题：{r.get('title', '')}\n摘要：{r.get('content', '')}\n链接：{r.get('url', '')}\n\n"
-            
+
             print(f"✅[Tavily 搜索成功] 成功抓取到 {len(results)} 条高质量网络数据！")
             return context
-            
+
         else:
             print(f"❌[Tavily 搜索异常] HTTP {res.status_code}: {res.text}")
             return ""
-            
+
     except Exception as e:
-        print(f"❌[Tavily 搜索彻底崩溃] 报错信息如下：")
+        print("❌[Tavily 搜索彻底崩溃] 报错信息如下：")
         traceback.print_exc()
         return ""
 
@@ -214,13 +214,11 @@ def get_web_search_context(query):
 # 混合上下文融合架构 + 高可用双引擎兜底 (Hybrid Context + HA Fallback)
 # ==========================================
 def fetch_llm(user_id, prompt):
-    global task_pool, history_pool
-
     bj_tz = timezone(timedelta(hours=8))
     current_time = datetime.now(bj_tz).strftime("%Y年%m月%d日 %H:%M %A")
 
     print(f"🚀启动并行检索流 -> 提问: {prompt}")
-    
+
     try:
         kb_context = search_knowledge_base(prompt)
     except Exception as e:
@@ -255,7 +253,7 @@ def fetch_llm(user_id, prompt):
             history_pool[user_id] = history_pool[user_id][-MAX_HISTORY:]
         current_messages = list(history_pool[user_id])
         task_pool[user_id] = {"status": "processing", "result": ""}
-    
+
     system_prompt = {"role": "system", "content": system_role_desc}
     messages_to_send = [system_prompt] + current_messages
 
@@ -264,28 +262,28 @@ def fetch_llm(user_id, prompt):
     # ==========================================
     fallback_model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     models_to_try = [MODEL, fallback_model] # MODEL 是环境变量里的主模型
-    
+
     success = False
     error_logs = [] # 用于收集每个模型失败的真实原因
-    
+
     for attempt, current_model in enumerate(models_to_try):
         role_label = "主模型" if attempt == 0 else "备用重火力模型"
         print(f"🔄[切换引擎] 正在呼叫 {role_label}: {current_model}")
-        
+
         payload = {
-            "model": current_model, 
+            "model": current_model,
             "messages": messages_to_send,
             "max_tokens": MAX_TOKENS
         }
-        
+
         try:
             res = requests.post(API_URL, json=payload, headers={"Authorization": f"Bearer {API_KEY}"}, timeout=180)
-            
+
             if res.status_code == 200:
                 data = res.json()
                 # 兼容 OpenAI 格式返回
                 response_text = data["choices"][0]["message"]["content"]
-                
+
                 with pool_lock:
                     history_pool[user_id].append({"role": "assistant", "content": response_text})
                     if len(history_pool[user_id]) > MAX_HISTORY:
@@ -294,28 +292,32 @@ def fetch_llm(user_id, prompt):
                     cleaned_text_for_user = clean_markdown_for_wechat(response_text)
                     task_pool[user_id]["result"] = cleaned_text_for_user
                     task_pool[user_id]["status"] = "done"
-                    
+
                 success = True
                 print(f"✅ {role_label} 回答成功！")
                 break  # 成功拿到数据，直接跳出重试循环
-                
+
             else:
                 error_logs.append(f"[{current_model}] 拒绝响应 HTTP {res.status_code}: {res.text}")
-                
+
         except requests.exceptions.ReadTimeout:
             error_logs.append(f"[{current_model}] 思考超时 (ReadTimeout)")
         except Exception as e:
             error_logs.append(f"[{current_model}] 发生异常: {str(e)}")
-            
+
     # 如果把主模型和备选模型都试了一遍还是不行，抛出最终错误
     if not success:
-        print(f"❌所有模型均告溃败:\n" + "\n".join(error_logs))
+        print("❌所有模型均告溃败:\n" + "\n".join(error_logs))
         with pool_lock:
-            task_pool[user_id]["result"] = "大模型可能遇到了无法解答或涉及安全限制的难题，全部罢工了。换个简单的问法试试吧！"
-            task_pool[user_id]["status"] = "error"
+            # 防御：用户可能在处理期间调用了 /clear，任务/历史已被删除时不再回写，避免 KeyError
+            task = task_pool.get(user_id)
+            if task is not None:
+                task["result"] = "大模型可能遇到了无法解答或涉及安全限制的难题，全部罢工了。换个简单的问法试试吧！"
+                task["status"] = "error"
             # 撤回用户最后一次发送的问题，避免污染历史上下文
-            if history_pool[user_id] and history_pool[user_id][-1]["role"] == "user":
-                history_pool[user_id].pop()
+            history = history_pool.get(user_id)
+            if history and history[-1]["role"] == "user":
+                history.pop()
 
 # ==========================================
 # 极简鉴权拦截器
@@ -323,39 +325,42 @@ def fetch_llm(user_id, prompt):
 def verify_auth():
     """验证请求头中的 Authorization 是否与本地 API_KEY 匹配"""
     auth_header = request.headers.get("Authorization")
-    if auth_header != f"Bearer {API_KEY}":
-        return False
-    return True
+    return auth_header == f"Bearer {API_KEY}"
 
 # ==========================================
 # 画图后台逻辑
 # ==========================================
 def generate_image(user_id, prompt):
-    global task_pool
     with pool_lock:
         task_pool[user_id] = {"status": "processing", "result": ""}
-    
+
+    # 未配置 Cloudflare 凭据时直接报错，避免发出注定失败的请求
+    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+        with pool_lock:
+            task_pool[user_id]["result"] = "出图失败: 未配置 CF_ACCOUNT_ID / CF_API_TOKEN 环境变量"
+            task_pool[user_id]["status"] = "error"
+        return
+
     ai_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-2-klein-4b"
     headers = {"Authorization": f"Bearer {CF_API_TOKEN}"}
-    
-    max_retries = 2  # 设置最多请求 2 次（1次正常请求 + 1次失败重试）
-    
+
+    max_retries = 2  # 设置最多请求 2 次（1 次正常请求 + 超时后重试 1 次；非超时错误不重试）
+
     for attempt in range(max_retries):
         try:
             payload = {
                 "prompt": (None, prompt) # (文件名/字段名, 内容)
             }
-            
+
             res = requests.post(ai_url, headers=headers, files=payload, timeout=240)
-            
+
             if res.status_code == 200:
                 image_filename = f"{uuid.uuid4().hex}.png"
                 image_path = os.path.join("static", image_filename)
-                
+
                 # 防御性解析：处理 CF 可能返回 base64 JSON 的情况
                 content_type = res.headers.get("Content-Type", "")
                 if "application/json" in content_type:
-                    import base64
                     data = res.json()
                     if "result" in data and "image" in data["result"]:
                         img_bytes = base64.b64decode(data["result"]["image"])
@@ -367,24 +372,24 @@ def generate_image(user_id, prompt):
                     # 正常的二进制流直接写入
                     with open(image_path, "wb") as f:
                         f.write(res.content)
-                
+
                 with pool_lock:
                     task_pool[user_id]["result"] = image_filename
-                    task_pool[user_id]["status"] = "done_image" 
-                    
+                    task_pool[user_id]["status"] = "done_image"
+
                 break  # 【关键】成功拿到图片，直接跳出重试循环
-                
+
             else:
                 # Cloudflare 返回了 5xx 或 4xx 错误
                 raise Exception(f"HTTP {res.status_code}: {res.text}")
-                
+
         except requests.exceptions.ReadTimeout:
             print(f"⚠️第 {attempt + 1} 次画图请求 Cloudflare 超时，正在准备重试...")
             if attempt == max_retries - 1:  # 如果已经是最后一次尝试，妥协报错
                 with pool_lock:
                     task_pool[user_id]["result"] = "云端 GPU 算力排队严重或生成时间过长，触发了超时限制，请稍后再试。"
                     task_pool[user_id]["status"] = "error"
-                    
+
         except Exception as e:
             error_msg = str(e)
             print(f"画图请求异常: {error_msg}")
@@ -402,9 +407,12 @@ def draw_image():
         return jsonify({"msg": "error", "error": "Unauthorized"}), 401
 
     data = request.get_json()
+    if not data:
+        return jsonify({"msg": "error", "error": "Invalid JSON"}), 400
+
     user_id = data.get("user_id")
     prompt = data.get("prompt")
-    
+
     if not user_id or not prompt:
         return jsonify({"msg": "error", "error": "Missing params"}), 400
 
@@ -423,16 +431,16 @@ def ask_question():
     data = request.get_json()
     if not data:
         return jsonify({"msg": "error", "error": "Invalid JSON"}), 400
-        
+
     user_id = data.get("user_id")
     text = data.get("text")
-    
+
     if not user_id or not text:
         return jsonify({"msg": "error", "error": "Missing user_id or text"}), 400
 
     thread = threading.Thread(target=fetch_llm, args=(user_id, text))
     thread.start()
-    
+
     return jsonify({"msg": "ok"})
 
 # 取件路由增加对图片的特殊分发处理
@@ -444,17 +452,17 @@ def get_result():
     user_id = request.args.get("user_id")
     if not user_id:
         return jsonify({"status": "error", "data": "Missing user_id"})
-        
+
     with pool_lock:
         if user_id not in task_pool:
             return jsonify({"status": "idle", "data": "当前没有正在处理的问题，请先发送『ai 问题』（ai后面有空格）进行提问。"})
-            
+
         task = task_pool[user_id]
         if task["status"] in ["done", "error"]:
             res = task["result"]
-            
+
             CHUNK_SIZE = 600
-            
+
             if len(res) > CHUNK_SIZE:
                 # 调用智能断句函数
                 split_index = find_smart_split_index(res, CHUNK_SIZE)
@@ -463,7 +471,7 @@ def get_result():
                 # 把剩下的内容重新存回任务池，等待用户下一次取件
                 task["result"] = res[split_index:].strip()
                 return jsonify({
-                    "status": "done", 
+                    "status": "done",
                     "data": chunk + "\n\n...(字数超限，请再次发送『ai 取件』（ai后面有空格）获取剩余内容)"
                 })
             else:
@@ -475,7 +483,7 @@ def get_result():
             res = task["result"] # 拿到刚才生成的文件名
             del task_pool[user_id]
             return jsonify({"status": "done_image", "data": res})
-            
+
         elif task["status"] == "processing":
             return jsonify({"status": "processing", "data": "模型还在疯狂输出中，请稍后再次发送『ai 取件』（ai后面有空格）..."})
 
@@ -488,26 +496,56 @@ def clear_history():
     user_id = data.get("user_id") if data else None
     if not user_id:
         return jsonify({"msg": "error", "error": "Missing user_id"}), 400
-        
+
     with pool_lock:
         if user_id in history_pool:
             del history_pool[user_id]
         if user_id in task_pool:
             del task_pool[user_id]
-            
+
     return jsonify({"msg": "ok"})
 
 # ==========================================
 # 原有的 ASCII Bear 路由
 # ==========================================
+def _relative_luminance(hex_color):
+    """计算 WCAG 相对亮度，用于保证文字与背景的对比度"""
+    def channel(c):
+        c /= 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+# 首页背景色 #f5f5f5 的 WCAG 相对亮度（预先算好，避免每次请求重复计算）
+rel_lum_bg = _relative_luminance("#f5f5f5")
+
+def random_bear_color():
+    """随机生成一个在浅色背景 (#f5f5f5) 上始终清晰可读的颜色
+
+    旧实现 random.randint(0, 0xFFFFFF) 有小概率抽出接近背景色的过浅颜色，
+    导致小熊几乎不可见。这里改为随机色相 + 饱和度，再按 WCAG 相对亮度
+    逐级下调亮度，保证与背景的对比度不低于 3:1（大号文本 AA 级）。
+    """
+    hue = random.random()
+    saturation = random.uniform(0.5, 0.9)
+    # 背景亮度约 0.914；对比度 ≥ 3:1 要求前景亮度 ≤ 约 0.27
+    max_luminance = (rel_lum_bg + 0.05) / 3 - 0.05
+    lightness = 0.55
+    while lightness > 0.1:
+        r, g, b = colorsys.hls_to_rgb(hue, lightness, saturation)
+        hex_color = '#%02x%02x%02x' % (round(r * 255), round(g * 255), round(b * 255))
+        if _relative_luminance(hex_color) <= max_luminance:
+            return hex_color
+        lightness -= 0.05
+    return hex_color  # 极端情况下的兜底值（亮度已降至很低，必然可读）
+
 @app.route('/')
 def index():
-    return render_template('index.html', random=random)
+    return render_template('index.html', random_color=random_bear_color())
 
 @app.route('/bear.txt')
 def bear():
-    random_color = '#%06x' % random.randint(0, 0xFFFFFF)
-    return render_template('bear.txt', random_color=random_color)
+    return render_template('bear.txt', random_color=random_bear_color())
 
 if __name__ == '__main__':
     print("Server started on port 5000 using Waitress...")
