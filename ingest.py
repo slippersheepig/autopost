@@ -1,7 +1,9 @@
-import os
-import requests
 import json
+import os
+import sys
 import uuid
+
+import requests
 
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN")
@@ -17,14 +19,25 @@ HEADERS_VECTOR = {
 }
 
 def chunk_text(text, chunk_size=500, overlap=50):
+    """按固定长度切分文本，相邻块之间保留 overlap 个字符，避免语义被硬切断"""
+    if overlap >= chunk_size:
+        raise ValueError("overlap 必须小于 chunk_size，否则会陷入死循环")
+
     chunks = []
     for i in range(0, len(text), chunk_size - overlap):
         chunks.append(text[i:i + chunk_size])
     return chunks
 
 def get_embeddings(texts):
+    """调用 bge-m3 把文本批量转向量，失败时抛出带状态码的异常"""
     res = requests.post(AI_URL, headers=HEADERS_AI, json={"text": texts}, timeout=60)
-    return res.json()["result"]["data"]
+    if res.status_code != 200:
+        raise RuntimeError(f"向量化请求失败 HTTP {res.status_code}: {res.text}")
+
+    data = res.json()
+    if "result" not in data or not data["result"].get("data"):
+        raise RuntimeError(f"向量化返回结构异常: {data}")
+    return data["result"]["data"]
 
 def load_processed_files(log_path):
     if os.path.exists(log_path):
@@ -56,7 +69,7 @@ def ingest_directory(directory_path):
 
         batch_size = 10
         for i in range(0, len(chunks), batch_size):
-            batch_texts = chunks[i:i+batch_size]
+            batch_texts = chunks[i:i + batch_size]
             embeddings = get_embeddings(batch_texts)
 
             vectors_to_insert = []
@@ -79,4 +92,8 @@ def ingest_directory(directory_path):
         mark_as_processed(log_file_path, filename)
 
 if __name__ == "__main__":
-    ingest_directory("/data")
+    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+        raise SystemExit("请先设置 CF_ACCOUNT_ID 与 CF_API_TOKEN 环境变量后再运行入库脚本")
+
+    # 支持通过命令行参数指定目录，默认为容器内挂载的 /data
+    ingest_directory(sys.argv[1] if len(sys.argv) > 1 else "/data")
