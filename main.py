@@ -3,18 +3,20 @@ This is the main Python file that runs the Flask application and the LLM bufferi
 """
 import base64
 import colorsys
+import hmac
 import os
-import re
-import requests
 import random
+import re
+import threading
 import traceback
 import uuid
-import threading
-from flask import Flask, render_template, request, jsonify
 from datetime import datetime, timedelta, timezone
+
+import requests
+from flask import Flask, jsonify, render_template, request
 from waitress import serve
 
-app = Flask(__name__, static_folder='static', static_url_path='/static')
+app = Flask(__name__, static_folder="static", static_url_path="/static")
 os.makedirs("static", exist_ok=True)
 
 # ==========================================
@@ -29,6 +31,14 @@ CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN")
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
 INDEX_NAME = "wx-kb"
+
+# 主模型不可用时自动切换的备用模型
+FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+# 单次取件返回的最大字符数（微信公众号单条消息有长度限制）
+REPLY_CHUNK_SIZE = 600
+
+if API_KEY == "your_api_key":
+    print("⚠️[安全警告] 未配置 API_KEY 环境变量，当前使用代码里的默认密钥，任何知道该密钥的人都能调用本服务。")
 
 # 线程锁，确保多用户并发访问字典时的绝对安全
 pool_lock = threading.Lock()
@@ -145,6 +155,9 @@ def search_knowledge_base(query_text):
     try:
         # 1. 把用户的问题变成向量
         emb_res = requests.post(ai_url, headers=headers, json={"text": [query_text]}, timeout=30).json()
+        if "result" not in emb_res or not emb_res["result"].get("data"):
+            print(f"向量化失败: {emb_res.get('errors', emb_res)}")
+            return ""
         query_vector = emb_res["result"]["data"][0]
 
         # 2. 去数据库搜最相似的 3 个段落，并要求返回 metadata（原文）
@@ -154,6 +167,9 @@ def search_knowledge_base(query_text):
             "returnValues": False,
             "returnMetadata": "all"
         }, timeout=30).json()
+        if "result" not in search_res or "matches" not in search_res["result"]:
+            print(f"知识库检索失败: {search_res.get('errors', search_res)}")
+            return ""
 
         # 3. 拼接搜到的文本
         contexts = [match["metadata"]["text"] for match in search_res["result"]["matches"]]
@@ -217,7 +233,7 @@ def fetch_llm(user_id, prompt):
     bj_tz = timezone(timedelta(hours=8))
     current_time = datetime.now(bj_tz).strftime("%Y年%m月%d日 %H:%M %A")
 
-    print(f"🚀启动并行检索流 -> 提问: {prompt}")
+    print(f"🚀启动混合检索流 -> 提问: {prompt}")
 
     try:
         kb_context = search_knowledge_base(prompt)
@@ -231,7 +247,7 @@ def fetch_llm(user_id, prompt):
         print(f"全网实时搜索异常: {e}")
         web_context = ""
 
-    print(f"📊[混合检索数据量] 知识库: {len(kb_context if kb_context else '')} 字 | 全网搜索: {len(web_context if web_context else '')} 字")
+    print(f"📊[混合检索数据量] 知识库: {len(kb_context)} 字 | 全网搜索: {len(web_context)} 字")
 
     system_role_desc = (
         f"你是一个微信公众号的智能助手。【重要提示：当前真实北京时间是 {current_time}】。\n"
@@ -260,21 +276,21 @@ def fetch_llm(user_id, prompt):
     # ==========================================
     # 🌟 核心升级：高可用主备模型轮询策略
     # ==========================================
-    fallback_model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-    models_to_try = [MODEL, fallback_model] # MODEL 是环境变量里的主模型
+    models_to_try = [MODEL, FALLBACK_MODEL]  # MODEL 是环境变量里的主模型
+    payload = {
+        "model": MODEL,
+        "messages": messages_to_send,
+        "max_tokens": MAX_TOKENS
+    }
 
     success = False
-    error_logs = [] # 用于收集每个模型失败的真实原因
+    error_logs = []  # 用于收集每个模型失败的真实原因
 
     for attempt, current_model in enumerate(models_to_try):
         role_label = "主模型" if attempt == 0 else "备用重火力模型"
         print(f"🔄[切换引擎] 正在呼叫 {role_label}: {current_model}")
 
-        payload = {
-            "model": current_model,
-            "messages": messages_to_send,
-            "max_tokens": MAX_TOKENS
-        }
+        payload["model"] = current_model
 
         try:
             res = requests.post(API_URL, json=payload, headers={"Authorization": f"Bearer {API_KEY}"}, timeout=180)
@@ -325,7 +341,8 @@ def fetch_llm(user_id, prompt):
 def verify_auth():
     """验证请求头中的 Authorization 是否与本地 API_KEY 匹配"""
     auth_header = request.headers.get("Authorization")
-    return auth_header == f"Bearer {API_KEY}"
+    # 使用恒定时间比较，避免通过响应耗时差异推测密钥
+    return hmac.compare_digest(auth_header or "", f"Bearer {API_KEY}")
 
 # ==========================================
 # 画图后台逻辑
@@ -349,7 +366,7 @@ def generate_image(user_id, prompt):
     for attempt in range(max_retries):
         try:
             payload = {
-                "prompt": (None, prompt) # (文件名/字段名, 内容)
+                "prompt": (None, prompt)  # (文件名/字段名, 内容)
             }
 
             res = requests.post(ai_url, headers=headers, files=payload, timeout=240)
@@ -401,7 +418,7 @@ def generate_image(user_id, prompt):
 # ==========================================
 # 画图专用入口
 # ==========================================
-@app.route('/draw', methods=['POST'])
+@app.route("/draw", methods=["POST"])
 def draw_image():
     if not verify_auth():
         return jsonify({"msg": "error", "error": "Unauthorized"}), 401
@@ -416,14 +433,14 @@ def draw_image():
     if not user_id or not prompt:
         return jsonify({"msg": "error", "error": "Missing params"}), 400
 
-    thread = threading.Thread(target=generate_image, args=(user_id, prompt))
+    thread = threading.Thread(target=generate_image, args=(user_id, prompt), daemon=True)
     thread.start()
     return jsonify({"msg": "ok"})
 
 # ==========================================
 # AI 缓冲代理 API 路由
 # ==========================================
-@app.route('/ask', methods=['POST'])
+@app.route("/ask", methods=["POST"])
 def ask_question():
     if not verify_auth():
         return jsonify({"msg": "error", "error": "Unauthorized"}), 401
@@ -438,56 +455,64 @@ def ask_question():
     if not user_id or not text:
         return jsonify({"msg": "error", "error": "Missing user_id or text"}), 400
 
-    thread = threading.Thread(target=fetch_llm, args=(user_id, text))
+    thread = threading.Thread(target=fetch_llm, args=(user_id, text), daemon=True)
     thread.start()
 
     return jsonify({"msg": "ok"})
 
 # 取件路由增加对图片的特殊分发处理
-@app.route('/get_result', methods=['GET'])
+@app.route("/get_result", methods=["GET"])
 def get_result():
     if not verify_auth():
         return jsonify({"status": "error", "data": "Unauthorized"}), 401
 
     user_id = request.args.get("user_id")
     if not user_id:
-        return jsonify({"status": "error", "data": "Missing user_id"})
+        return jsonify({"status": "error", "data": "Missing user_id"}), 400
 
     with pool_lock:
-        if user_id not in task_pool:
+        task = task_pool.get(user_id)
+        if task is None:
             return jsonify({"status": "idle", "data": "当前没有正在处理的问题，请先发送『ai 问题』（ai后面有空格）进行提问。"})
 
-        task = task_pool[user_id]
-        if task["status"] in ["done", "error"]:
-            res = task["result"]
-
-            CHUNK_SIZE = 600
-
-            if len(res) > CHUNK_SIZE:
-                # 调用智能断句函数
-                split_index = find_smart_split_index(res, CHUNK_SIZE)
-                # 截取到标点符号处，发给用户
-                chunk = res[:split_index].strip()
-                # 把剩下的内容重新存回任务池，等待用户下一次取件
-                task["result"] = res[split_index:].strip()
-                return jsonify({
-                    "status": "done",
-                    "data": chunk + "\n\n...(字数超限，请再次发送『ai 取件』（ai后面有空格）获取剩余内容)"
-                })
-            else:
-                # 如果字数小于 600，一次性发完并彻底销毁任务
-                del task_pool[user_id]
-                return jsonify({"status": "done", "data": res})
-
-        elif task["status"] == "done_image":
-            res = task["result"] # 拿到刚才生成的文件名
-            del task_pool[user_id]
-            return jsonify({"status": "done_image", "data": res})
-
-        elif task["status"] == "processing":
+        if task["status"] == "processing":
             return jsonify({"status": "processing", "data": "模型还在疯狂输出中，请稍后再次发送『ai 取件』（ai后面有空格）..."})
 
-@app.route('/clear', methods=['POST'])
+        if task["status"] == "done_image":
+            # 拿到刚才生成的文件名后即可销毁任务
+            image_filename = task["result"]
+            del task_pool[user_id]
+            return jsonify({"status": "done_image", "data": image_filename})
+
+        # done / error 两种状态都走分段下发逻辑
+        res = task["result"]
+
+        if len(res) <= REPLY_CHUNK_SIZE:
+            # 如果字数不超限，一次性发完并彻底销毁任务
+            del task_pool[user_id]
+            return jsonify({"status": "done", "data": res})
+
+        # 调用智能断句函数，截取到标点符号处，发给用户
+        split_index = find_smart_split_index(res, REPLY_CHUNK_SIZE)
+        chunk = res[:split_index].strip()
+        remaining = res[split_index:].strip()
+
+        if not remaining:
+            # 剩余内容去掉首尾空白后已为空，直接结案，避免下一次取件返回空消息
+            del task_pool[user_id]
+            return jsonify({"status": "done", "data": chunk})
+
+        # 把剩下的内容重新存回任务池，等待用户下一次取件
+        task["result"] = remaining
+        return jsonify({
+            "status": "done",
+            "data": chunk + "\n\n...(字数超限，请再次发送『ai 取件』（ai后面有空格）获取剩余内容)"
+        })
+
+    # 兜底：任务状态异常时不应让接口返回空响应
+    return jsonify({"status": "idle", "data": "当前没有正在处理的问题，请先发送『ai 问题』（ai后面有空格）进行提问。"})
+
+@app.route("/clear", methods=["POST"])
 def clear_history():
     if not verify_auth():
         return jsonify({"msg": "error", "error": "Unauthorized"}), 401
@@ -531,6 +556,7 @@ def random_bear_color():
     # 背景亮度约 0.914；对比度 ≥ 3:1 要求前景亮度 ≤ 约 0.27
     max_luminance = (rel_lum_bg + 0.05) / 3 - 0.05
     lightness = 0.55
+    hex_color = "#000000"
     while lightness > 0.1:
         r, g, b = colorsys.hls_to_rgb(hue, lightness, saturation)
         hex_color = '#%02x%02x%02x' % (round(r * 255), round(g * 255), round(b * 255))
@@ -539,15 +565,15 @@ def random_bear_color():
         lightness -= 0.05
     return hex_color  # 极端情况下的兜底值（亮度已降至很低，必然可读）
 
-@app.route('/')
+@app.route("/")
 def index():
-    return render_template('index.html', random_color=random_bear_color())
+    return render_template("index.html", random_color=random_bear_color())
 
-@app.route('/bear.txt')
+@app.route("/bear.txt")
 def bear():
-    return render_template('bear.txt', random_color=random_bear_color())
+    return render_template("bear.txt", random_color=random_bear_color())
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     print("Server started on port 5000 using Waitress...")
     # 配置 threads=10，确保有充足的原生线程池来处理高并发请求
     serve(app, host="0.0.0.0", port=5000, threads=10)
