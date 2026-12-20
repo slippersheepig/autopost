@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text x=%2250%%22 y=%2250%%22 style=%22dominant-baseline:central;text-anchor:middle;font-size:90px;%22>🐻</text></svg>" />
     <title>ASCII Bear</title>
     <style>
@@ -15,17 +17,25 @@
             display: flex;
             justify-content: center;
             align-items: center;
-            height: 100vh;
+            min-height: 100vh;
+            overflow: auto;
+            padding: 1rem;
+            box-sizing: border-box;
         }
         .bear {
             text-align: center;
-            font-size: 2rem;
+            /* 小熊每行约 90 个字符，按视口宽度缩放字号，避免手机端横向溢出 */
+            font-size: clamp(0.4rem, 1.6vw, 2rem);
+            line-height: 1.1;
+        }
+        .bear pre {
+            margin: 0;
         }
     </style>
     <script>
         setTimeout(function() {
             location.reload();
-        }, 3600000); // Refresh every hour (in milliseconds)
+        }, 3600000); // 每小时自动刷新一次，让小熊换一种颜色
     </script>
 </head>
 <body>
