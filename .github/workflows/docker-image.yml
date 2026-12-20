@@ -6,8 +6,6 @@ on:
     workflows: ["Auto Merge Dependabot PRs"]
     types:
       - completed
-  push:
-    branches: ["main"]
 
 jobs:
   docker:
