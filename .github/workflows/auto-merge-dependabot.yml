@@ -4,7 +4,9 @@ on:
   pull_request:
     types: [opened, synchronize]
 
-permissions: write-all
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
   merge:
@@ -14,16 +16,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Install gh
-        run: |
-          latest_version=$(curl -s https://api.github.com/repos/cli/cli/releases/latest | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
-          download_url="https://github.com/cli/cli/releases/download/v${latest_version}/gh_${latest_version}_linux_amd64.tar.gz"
-          wget $download_url
-          tar -xvf gh_${latest_version}_linux_amd64.tar.gz
-          sudo mv gh_${latest_version}_linux_amd64/bin/gh /usr/local/bin
-          rm gh_${latest_version}_linux_amd64.tar.gz
-          rm -rf gh_${latest_version}_linux_amd64
 
       - name: Configure Git
         run: |
@@ -36,5 +28,5 @@ jobs:
         run: |
           # 获取 PR 号码
           PR_NUMBER=$(jq -r .pull_request.number < "$GITHUB_EVENT_PATH")
-          # 合并 PR
-          gh pr merge $PR_NUMBER --auto --merge --delete-branch
+          # 合并 PR（ubuntu-latest 已预装 gh，无需重复安装）
+          gh pr merge "$PR_NUMBER" --auto --merge --delete-branch
